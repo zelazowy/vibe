@@ -6,6 +6,7 @@ import argparse
 import json
 import os
 import shutil
+import sys
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -195,12 +196,25 @@ def ensure_parent(path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
 
 
-def apply_moves(root: Path, moves: list[MoveOp], manifest_path: Path) -> None:
+def print_progress(current: int, total: int, label: str) -> None:
+    if total <= 0:
+        return
+    width = 30
+    filled = int(width * current / total)
+    bar = "#" * filled + "-" * (width - filled)
+    print(f"\r{label}: [{bar}] {current}/{total}", end="", file=sys.stderr, flush=True)
+    if current == total:
+        print(file=sys.stderr, flush=True)
+
+
+def apply_moves(root: Path, moves: list[MoveOp], manifest_path: Path, *, verbose: bool = False) -> None:
     manifest = manifest_from_moves(root, moves)
     manifest["status"] = "running"
     write_manifest(manifest_path, manifest)
 
-    for move in moves:
+    total = len(moves)
+
+    for index, move in enumerate(moves, start=1):
         ensure_parent(move.dst)
         shutil.move(str(move.src), str(move.dst))
         manifest["completed"].append(
@@ -211,6 +225,10 @@ def apply_moves(root: Path, moves: list[MoveOp], manifest_path: Path) -> None:
             }
         )
         write_manifest(manifest_path, manifest)
+        if verbose:
+            print(f"[{index}/{total}] {move.src.relative_to(root)} -> {move.dst.relative_to(root)}")
+        else:
+            print_progress(index, total, "Applying moves")
 
     manifest["status"] = "completed"
     write_manifest(manifest_path, manifest)
@@ -234,19 +252,28 @@ def latest_manifest(root: Path) -> Path | None:
     return manifests[-1] if manifests else None
 
 
-def undo_moves(manifest_path: Path) -> None:
+def undo_moves(manifest_path: Path, *, verbose: bool = False) -> None:
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     root = Path(manifest["root"]).resolve()
     completed = manifest.get("completed", [])
+    total = len(completed)
 
-    for move in reversed(completed):
+    for index, move in enumerate(reversed(completed), start=1):
         src = Path(move["src"])
         dst = Path(move["dst"])
         if not dst.exists():
+            if verbose:
+                print(f"[{index}/{total}] skipping missing destination {dst.relative_to(root)}")
+            else:
+                print_progress(index, total, "Undoing moves")
             continue
         ensure_parent(src)
         shutil.move(str(dst), str(src))
         cleanup_empty_dirs(dst.parent, root)
+        if verbose:
+            print(f"[{index}/{total}] {dst.relative_to(root)} -> {src.relative_to(root)}")
+        else:
+            print_progress(index, total, "Undoing moves")
 
     manifest["status"] = "undone"
     write_manifest(manifest_path, manifest)
@@ -269,6 +296,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("root", nargs="?", default=".", help="Astro library root. Defaults to the current directory.")
     parser.add_argument("--apply", action="store_true", help="Apply planned moves. Default is dry run.")
     parser.add_argument("--undo", nargs="?", const="LATEST", help="Undo a previous apply using a manifest path or the latest manifest.")
+    parser.add_argument("--verbose", action="store_true", help="Print every move instead of a compact progress bar.")
     return parser.parse_args()
 
 
@@ -285,7 +313,7 @@ def main() -> int:
         if manifest_path is None or not manifest_path.exists():
             print("error: no manifest found to undo")
             return 1
-        undo_moves(manifest_path)
+        undo_moves(manifest_path, verbose=args.verbose)
         print(f"Undo completed using {manifest_path}")
         return 0
 
@@ -295,7 +323,7 @@ def main() -> int:
         return 0
 
     manifest_path = make_manifest_path(root)
-    apply_moves(root, moves, manifest_path)
+    apply_moves(root, moves, manifest_path, verbose=args.verbose)
     summary = summarize(moves)
     print(f"Applied {summary['files']} file moves and {summary['dirs']} directory moves.")
     print(f"Undo manifest: {manifest_path}")
